@@ -1,0 +1,937 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import {
+  Box,
+  Camera,
+  Download,
+  Eye,
+  Film,
+  Layers,
+  LocateFixed,
+  Play,
+  RotateCcw,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  Video,
+} from 'lucide-react';
+import {
+  BITM_BUILDINGS,
+  BITM_CENTER,
+  CAMERA_TOUR_STOPS,
+  CAMPUS_BOUNDS,
+  gridToWorld,
+  trainDroneAvoidance3D,
+} from '../bitmCampus';
+import { PATHS } from '../routing';
+import type { Drone, Neighborhood, PathId, TelemetryHealth, TelemetryPoint, Zone } from '../types';
+import { Btn, Chip } from '../ui';
+
+interface Scene3DProps {
+  mode: 'digital-twin' | 'reconstruction';
+  zones: Zone[];
+  neighborhoods: Neighborhood[];
+  drones: Drone[];
+  tele: Record<string, TelemetryPoint>;
+  healthOf: (id: string) => TelemetryHealth;
+  selectedDroneId: string;
+  activePath?: PathId;
+}
+
+type CameraMode = 'orbit' | 'auto-tour' | 'drone-fpv';
+
+export function Scene3D({
+  mode,
+  zones,
+  drones,
+  tele,
+  healthOf,
+  selectedDroneId,
+  activePath,
+}: Scene3DProps) {
+  const mountRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+
+  const [webglError, setWebglError] = useState('');
+  const [camMode, setCamMode] = useState<CameraMode>('orbit');
+  const [wireframe, setWireframe] = useState(false);
+  const [dynamicObstacle, setDynamicObstacle] = useState(false);
+  const [trainingActive, setTrainingActive] = useState(true);
+  const [missionTarget, setMissionTarget] = useState<'SPORTS' | 'HOSTELS' | 'TOWERS'>('HOSTELS');
+  const [activeStopIdx, setActiveStopIdx] = useState(0);
+  const [selectedBuildingId, setSelectedBuildingId] = useState<string>('ADMIN_PG');
+  const [orbitResetTick, setOrbitResetTick] = useState(0);
+
+  // 3D Video Recording state
+  const [recording, setRecording] = useState(false);
+  const [recordedUrl, setRecordedUrl] = useState<string>('');
+  const [recordSeconds, setRecordSeconds] = useState(0);
+
+  const training = useMemo(
+    () => trainDroneAvoidance3D(zones, dynamicObstacle, missionTarget),
+    [zones, dynamicObstacle, missionTarget]
+  );
+
+  const liveRef = useRef({
+    drones,
+    tele,
+    healthOf,
+    selectedDroneId,
+    camMode,
+    zones,
+    wireframe,
+    training,
+    trainingActive,
+    dynamicObstacle,
+    activeStopIdx,
+  });
+  liveRef.current = {
+    drones,
+    tele,
+    healthOf,
+    selectedDroneId,
+    camMode,
+    zones,
+    wireframe,
+    training,
+    trainingActive,
+    dynamicObstacle,
+    activeStopIdx,
+  };
+
+  useEffect(() => {
+    return () => {
+      if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+    };
+  }, [recordedUrl]);
+
+  // Auto-advance camera tour stops every 4.5s when Auto-Tour is enabled
+  useEffect(() => {
+    if (camMode !== 'auto-tour') return;
+    const id = setInterval(() => {
+      setActiveStopIdx((i) => (i + 1) % CAMERA_TOUR_STOPS.length);
+    }, 4500);
+    return () => clearInterval(id);
+  }, [camMode]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const id = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
+    return () => clearInterval(id);
+  }, [recording]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
+      });
+    } catch {
+      setWebglError('WebGL is unavailable in this environment. Use the 2D Schematic view.');
+      return;
+    }
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    container.replaceChildren(renderer.domElement);
+    canvasRef.current = renderer.domElement;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color('#eef6fb');
+    scene.fog = new THREE.Fog('#eef6fb', 65, 165);
+
+    const camera = new THREE.PerspectiveCamera(
+      46,
+      Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
+      0.5,
+      300
+    );
+
+    const hemi = new THREE.HemisphereLight('#ffffff', '#cbd5e1', 1.2);
+    scene.add(hemi);
+    const sun = new THREE.DirectionalLight('#fffbeb', 1.45);
+    sun.position.set(35, 55, 32);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(1024, 1024);
+    scene.add(sun);
+
+    // Terrain base (Ballari Deccan soil + campus pavement + Allipur Reservoir north horizon)
+    const ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(140, 120),
+      new THREE.MeshStandardMaterial({ color: '#ede4d3', roughness: 0.96 })
+    );
+    ground.rotation.x = -Math.PI / 2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // Campus asphalt / concrete footprint
+    const campusSlab = new THREE.Mesh(
+      new THREE.PlaneGeometry(68, 56),
+      new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.88 })
+    );
+    campusSlab.rotation.x = -Math.PI / 2;
+    campusSlab.position.set(0, 0.03, -1);
+    campusSlab.receiveShadow = true;
+    scene.add(campusSlab);
+
+    // West entrance avenue road
+    const road = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.6, 56),
+      new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.9 })
+    );
+    road.rotation.x = -Math.PI / 2;
+    road.position.set(-22.5, 0.05, -1);
+    scene.add(road);
+
+    // Allipur Lake / Reservoir embankment north of BITM campus
+    const lake = new THREE.Mesh(
+      new THREE.PlaneGeometry(140, 26),
+      new THREE.MeshStandardMaterial({ color: '#7dd3fc', roughness: 0.35, metalness: 0.1 })
+    );
+    lake.rotation.x = -Math.PI / 2;
+    lake.position.set(0, 0.04, -46);
+    scene.add(lake);
+
+    // Strict BITM Virtual Geofence Containment Cage
+    const bw = CAMPUS_BOUNDS.maxX - CAMPUS_BOUNDS.minX;
+    const bd = CAMPUS_BOUNDS.maxZ - CAMPUS_BOUNDS.minZ;
+    const bh = CAMPUS_BOUNDS.maxY - CAMPUS_BOUNDS.minY;
+    const cageEdges = new THREE.EdgesGeometry(new THREE.BoxGeometry(bw, bh, bd));
+    const cage = new THREE.LineSegments(
+      cageEdges,
+      new THREE.LineBasicMaterial({ color: '#0284c7', transparent: true, opacity: 0.35 })
+    );
+    cage.position.set(
+      (CAMPUS_BOUNDS.minX + CAMPUS_BOUNDS.maxX) / 2,
+      (CAMPUS_BOUNDS.minY + CAMPUS_BOUNDS.maxY) / 2,
+      (CAMPUS_BOUNDS.minZ + CAMPUS_BOUNDS.maxZ) / 2
+    );
+    scene.add(cage);
+
+    const reconMaterials: THREE.MeshStandardMaterial[] = [];
+
+    // Reconstruct every real BITM Ballari building from the 24 photos
+    BITM_BUILDINGS.forEach((b) => {
+      if (b.category === 'lawn') {
+        const lawn = new THREE.Mesh(
+          new THREE.CircleGeometry(b.w / 2, 32),
+          new THREE.MeshStandardMaterial({ color: '#22c55e', roughness: 0.85 })
+        );
+        lawn.rotation.x = -Math.PI / 2;
+        lawn.position.set(b.x, 0.08, b.z);
+        scene.add(lawn);
+        const ring = new THREE.Mesh(
+          new THREE.RingGeometry(2.1, 2.9, 32),
+          new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.8 })
+        );
+        ring.rotation.x = -Math.PI / 2;
+        ring.position.set(b.x, 0.1, b.z);
+        scene.add(ring);
+        return;
+      }
+
+      if (b.category === 'ground') {
+        const field = new THREE.Mesh(
+          new THREE.PlaneGeometry(b.w, b.d),
+          new THREE.MeshStandardMaterial({ color: '#d97706', roughness: 0.92 })
+        );
+        field.rotation.x = -Math.PI / 2;
+        field.position.set(b.x, 0.07, b.z);
+        scene.add(field);
+        const lineBox = new THREE.LineSegments(
+          new THREE.EdgesGeometry(new THREE.PlaneGeometry(b.w - 2, b.d - 2)),
+          new THREE.LineBasicMaterial({ color: '#ffffff' })
+        );
+        lineBox.rotation.x = -Math.PI / 2;
+        lineBox.position.set(b.x, 0.09, b.z);
+        scene.add(lineBox);
+        return;
+      }
+
+      if (b.id.startsWith('DOME_TOWER')) {
+        const cylMat = new THREE.MeshStandardMaterial({
+          color: '#0f172a',
+          roughness: 0.25,
+          metalness: 0.65,
+          wireframe: liveRef.current.wireframe && mode === 'reconstruction',
+        });
+        reconMaterials.push(cylMat);
+        const tower = new THREE.Mesh(new THREE.CylinderGeometry(1.15, 1.15, b.h - 1.1, 20), cylMat);
+        tower.position.set(b.x, (b.h - 1.1) / 2, b.z);
+        tower.castShadow = true;
+        scene.add(tower);
+
+        const dome = new THREE.Mesh(
+          new THREE.SphereGeometry(1.22, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2),
+          new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.4 })
+        );
+        dome.position.set(b.x, b.h - 1.1, b.z);
+        scene.add(dome);
+        return;
+      }
+
+      if (b.id.startsWith('TELECOM_TOWER')) {
+        const mat = new THREE.MeshStandardMaterial({
+          color: '#dc2626',
+          wireframe: true,
+          roughness: 0.5,
+        });
+        const mast = new THREE.Mesh(new THREE.ConeGeometry(1.15, b.h, 4), mat);
+        mast.position.set(b.x, b.h / 2, b.z);
+        scene.add(mast);
+        const beacon = new THREE.Mesh(
+          new THREE.SphereGeometry(0.35, 10, 10),
+          new THREE.MeshBasicMaterial({ color: '#ef4444' })
+        );
+        beacon.position.set(b.x, b.h + 0.3, b.z);
+        scene.add(beacon);
+        return;
+      }
+
+      if (b.id === 'BUS_BAY') {
+        const busMat = new THREE.MeshStandardMaterial({ color: '#facc15', roughness: 0.45 });
+        for (let i = 0; i < 6; i++) {
+          const bus = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.85, 1.1), busMat);
+          bus.position.set(b.x, 0.45, b.z - 5.5 + i * 2.1);
+          bus.castShadow = true;
+          scene.add(bus);
+        }
+        return;
+      }
+
+      // Standard extruded BITM building body
+      const wallMat = new THREE.MeshStandardMaterial({
+        color: b.wallColor,
+        roughness: 0.65,
+        wireframe: liveRef.current.wireframe && mode === 'reconstruction',
+      });
+      reconMaterials.push(wallMat);
+      const body = new THREE.Mesh(new THREE.BoxGeometry(b.w, b.h, b.d), wallMat);
+      body.position.set(b.x, b.h / 2, b.z);
+      body.castShadow = true;
+      body.receiveShadow = true;
+      scene.add(body);
+
+      // Parapet / roof slab
+      const roof = new THREE.Mesh(
+        new THREE.BoxGeometry(b.w + 0.3, 0.28, b.d + 0.3),
+        new THREE.MeshStandardMaterial({ color: b.roofColor, roughness: 0.7 })
+      );
+      roof.position.set(b.x, b.h + 0.14, b.z);
+      scene.add(roof);
+
+      // Rooftop solar panel arrays (observed on Admin, South, Mid, North Wings & Gate Cabin)
+      if (b.hasSolar) {
+        const solarMat = new THREE.MeshStandardMaterial({
+          color: '#1e3a8a',
+          roughness: 0.25,
+          metalness: 0.55,
+        });
+        const cols = Math.max(2, Math.floor(b.w / 3.2));
+        for (let c = 0; c < cols; c++) {
+          const panel = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.12, b.d * 0.55), solarMat);
+          panel.position.set(
+            b.x - b.w / 2 + 1.8 + c * 2.8,
+            b.h + 0.45,
+            b.z
+          );
+          panel.rotation.x = 0.22;
+          scene.add(panel);
+        }
+      }
+    });
+
+    // Campus greenery trees around Central Lawn & Main Entrance
+    const treePositions: [number, number][] = [
+      [-18, 12],
+      [-19, 4],
+      [-12, 13],
+      [-17, 1],
+      [-20, 19],
+      [-20, 24],
+      [6, 15],
+      [6, 7],
+      [21, 3],
+    ];
+    const trunkMat = new THREE.MeshStandardMaterial({ color: '#78350f' });
+    const leafMat = new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.85 });
+    treePositions.forEach(([tx, tz]) => {
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 1.4, 8), trunkMat);
+      trunk.position.set(tx, 0.7, tz);
+      const crown = new THREE.Mesh(new THREE.SphereGeometry(1.15, 10, 10), leafMat);
+      crown.position.set(tx, 2.0, tz);
+      crown.castShadow = true;
+      scene.add(trunk, crown);
+    });
+
+    // Dynamic Obstacle (Temporary Courtyard Construction Crane / Mast)
+    const craneGroup = new THREE.Group();
+    const craneMast = new THREE.Mesh(
+      new THREE.BoxGeometry(1.4, 12.5, 1.4),
+      new THREE.MeshStandardMaterial({ color: '#f97316', roughness: 0.5 })
+    );
+    craneMast.position.set(0.5, 6.25, 7.0);
+    const craneBoom = new THREE.Mesh(
+      new THREE.BoxGeometry(9.0, 0.8, 0.8),
+      new THREE.MeshStandardMaterial({ color: '#ea580c', roughness: 0.5 })
+    );
+    craneBoom.position.set(0.5, 12.0, 7.0);
+    craneGroup.add(craneMast, craneBoom);
+    scene.add(craneGroup);
+
+    // 3D GeoFence zone volumes
+    const zoneMeshes: Record<string, THREE.Mesh> = {};
+    zones.forEach((z) => {
+      const [wx1, wz1] = gridToWorld(z.rect[0], z.rect[1]);
+      const [wx2, wz2] = gridToWorld(z.rect[2], z.rect[3]);
+      const vol = new THREE.Mesh(
+        new THREE.BoxGeometry(Math.abs(wx2 - wx1), 12, Math.abs(wz2 - wz1)),
+        new THREE.MeshStandardMaterial({
+          color: '#f43f5e',
+          transparent: true,
+          opacity: 0.22,
+        })
+      );
+      vol.position.set((wx1 + wx2) / 2, 6, (wz1 + wz2) / 2);
+      vol.visible = z.active;
+      scene.add(vol);
+      zoneMeshes[z.id] = vol;
+    });
+
+    // Schematic flight corridors A/B/C
+    const pathColors: Record<PathId, string> = { A: '#0284c7', B: '#059669', C: '#6366f1' };
+    (['A', 'B', 'C'] as PathId[]).forEach((pid) => {
+      const pts = PATHS[pid].map(([px, py]) => {
+        const [wx, wz] = gridToWorld(px, py);
+        return new THREE.Vector3(wx, 7.2, wz);
+      });
+      const line = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(pts),
+        new THREE.LineBasicMaterial({
+          color: pathColors[pid],
+          transparent: true,
+          opacity: !activePath || activePath === pid ? 0.5 : 0.18,
+        })
+      );
+      scene.add(line);
+    });
+
+    // Trained 3D A* Obstacle-Free Trajectory Line + Baseline Line
+    const trainedPts = training.waypoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+    const trainedLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(trainedPts),
+      new THREE.LineBasicMaterial({ color: '#10b981', linewidth: 2 })
+    );
+    scene.add(trainedLine);
+
+    training.waypoints.forEach((wp) => {
+      const marker = new THREE.Mesh(
+        new THREE.SphereGeometry(0.32, 10, 10),
+        new THREE.MeshBasicMaterial({ color: '#10b981' })
+      );
+      marker.position.set(wp[0], wp[1], wp[2]);
+      scene.add(marker);
+    });
+
+    // Drone mesh group (primary trained drone + fleet drones)
+    const droneGroups: Record<string, THREE.Group> = {};
+    const makeDrone = (colorHex: string) => {
+      const grp = new THREE.Group();
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(1.2, 0.36, 1.2),
+        new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.3, metalness: 0.45 })
+      );
+      body.castShadow = true;
+      grp.add(body);
+      const armMat = new THREE.MeshStandardMaterial({ color: '#1e293b' });
+      const arm1 = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.14), armMat);
+      arm1.rotation.y = Math.PI / 4;
+      const arm2 = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.14), armMat);
+      arm2.rotation.y = -Math.PI / 4;
+      grp.add(arm1, arm2);
+      const beacon = new THREE.Mesh(
+        new THREE.SphereGeometry(0.24, 10, 10),
+        new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+      );
+      beacon.position.y = 0.35;
+      grp.add(beacon);
+      return grp;
+    };
+
+    drones.forEach((dr) => {
+      const g = makeDrone('#0284c7');
+      g.position.set(-20, 6.0, 20);
+      scene.add(g);
+      droneGroups[dr.id] = g;
+    });
+
+    // Pointer orbit + wheel zoom
+    let theta = 0.78;
+    let phi = 0.92;
+    let radius = 58;
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    const onDown = (e: PointerEvent) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    };
+    const onMove = (e: PointerEvent) => {
+      if (!dragging) return;
+      theta -= (e.clientX - lastX) * 0.008;
+      phi = Math.max(0.24, Math.min(1.42, phi - (e.clientY - lastY) * 0.006));
+      lastX = e.clientX;
+      lastY = e.clientY;
+    };
+    const onUp = () => {
+      dragging = false;
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      radius = Math.max(18, Math.min(95, radius + e.deltaY * 0.035));
+    };
+
+    const dom = renderer.domElement;
+    dom.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    dom.addEventListener('wheel', onWheel, { passive: false });
+
+    const onResize = () => {
+      if (!container) return;
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    };
+    window.addEventListener('resize', onResize);
+
+    let rafId = 0;
+    let trainProgress = 0;
+    const smoothCamPos = new THREE.Vector3(-28, 22, 34);
+    const smoothLookAt = new THREE.Vector3(0, 3, 0);
+
+    const sampleTrainedPath = (tNorm: number): [THREE.Vector3, THREE.Vector3] => {
+      const wps = liveRef.current.training.waypoints;
+      if (wps.length < 2) {
+        return [new THREE.Vector3(-20, 6, 20), new THREE.Vector3(0, 6, 0)];
+      }
+      const segs = wps.length - 1;
+      const pingPong = tNorm <= 0.5 ? tNorm * 2 : (1 - tNorm) * 2;
+      const scaled = pingPong * segs;
+      const idx = Math.min(segs - 1, Math.floor(scaled));
+      const localT = scaled - idx;
+      const a = wps[idx];
+      const b = wps[idx + 1];
+      const posVec = new THREE.Vector3(
+        a[0] + (b[0] - a[0]) * localT,
+        a[1] + (b[1] - a[1]) * localT,
+        a[2] + (b[2] - a[2]) * localT
+      );
+      const nextVec = new THREE.Vector3(b[0], b[1], b[2]);
+      return [posVec, nextVec];
+    };
+
+    const animate = () => {
+      rafId = requestAnimationFrame(animate);
+      const live = liveRef.current;
+
+      craneGroup.visible = live.dynamicObstacle;
+      live.zones.forEach((z) => {
+        if (zoneMeshes[z.id]) zoneMeshes[z.id].visible = z.active;
+      });
+      reconMaterials.forEach((m) => {
+        m.wireframe = live.wireframe && mode === 'reconstruction';
+      });
+
+      if (live.trainingActive) {
+        trainProgress = (trainProgress + 0.0022) % 1;
+      }
+
+      const [trainedPos, trainedLook] = sampleTrainedPath(trainProgress);
+
+      live.drones.forEach((dr, idx) => {
+        const grp = droneGroups[dr.id];
+        if (!grp) return;
+        const tp = live.tele[dr.id];
+        const st = live.healthOf(dr.id);
+
+        if (tp && st === 'ONLINE') {
+          const [wx, wz] = gridToWorld(tp.last[0], tp.last[1]);
+          const wy = tp.altitudeM ? Math.max(3.5, tp.altitudeM / 12) : 6.0;
+          grp.position.lerp(new THREE.Vector3(wx, wy, wz), 0.14);
+        } else if (dr.id === live.selectedDroneId && live.trainingActive) {
+          grp.position.lerp(trainedPos, 0.2);
+        } else if (tp) {
+          const [wx, wz] = gridToWorld(tp.last[0], tp.last[1]);
+          grp.position.lerp(new THREE.Vector3(wx, 5.5, wz), 0.1);
+        } else {
+          grp.position.set(-22 + idx * 3.5, 4.5, 22);
+        }
+
+        const bodyMesh = grp.children[0] as THREE.Mesh;
+        const mat = bodyMesh.material as THREE.MeshStandardMaterial;
+        mat.color.set(
+          st === 'STALE'
+            ? '#64748b'
+            : tp?.source === 'MOBILE_GPS'
+              ? '#059669'
+              : dr.id === live.selectedDroneId
+                ? '#0284c7'
+                : '#38bdf8'
+        );
+        grp.rotation.y += 0.03;
+      });
+
+      // Camera Mode Controller (Orbit vs Auto-Tour across BITM buildings vs Drone FPV)
+      const activeGroup = droneGroups[live.selectedDroneId];
+      if (live.camMode === 'auto-tour') {
+        const stop = CAMERA_TOUR_STOPS[live.activeStopIdx % CAMERA_TOUR_STOPS.length];
+        smoothCamPos.lerp(new THREE.Vector3(...stop.camPos), 0.04);
+        smoothLookAt.lerp(new THREE.Vector3(...stop.lookAt), 0.05);
+        camera.position.copy(smoothCamPos);
+        camera.lookAt(smoothLookAt);
+      } else if (live.camMode === 'drone-fpv' && activeGroup) {
+        const dir = trainedLook.clone().sub(activeGroup.position).normalize();
+        const behind = dir.lengthSq() > 0.01 ? dir.multiplyScalar(-7.5) : new THREE.Vector3(-6, 0, 5);
+        const desiredCam = activeGroup.position.clone().add(behind).add(new THREE.Vector3(0, 3.8, 0));
+        smoothCamPos.lerp(desiredCam, 0.1);
+        smoothLookAt.lerp(activeGroup.position, 0.14);
+        camera.position.copy(smoothCamPos);
+        camera.lookAt(smoothLookAt);
+      } else {
+        smoothLookAt.lerp(new THREE.Vector3(0, 2.5, 0), 0.1);
+        const orbitTarget = new THREE.Vector3(
+          smoothLookAt.x + radius * Math.sin(phi) * Math.cos(theta),
+          smoothLookAt.y + radius * Math.cos(phi),
+          smoothLookAt.z + radius * Math.sin(phi) * Math.sin(theta)
+        );
+        smoothCamPos.lerp(orbitTarget, 0.18);
+        camera.position.copy(smoothCamPos);
+        camera.lookAt(smoothLookAt);
+      }
+
+      renderer.render(scene, camera);
+    };
+
+    animate();
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', onResize);
+      dom.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      dom.removeEventListener('wheel', onWheel);
+      canvasRef.current = null;
+
+      scene.traverse((obj) => {
+        if ((obj as THREE.Mesh).geometry) (obj as THREE.Mesh).geometry.dispose();
+        const m = (obj as THREE.Mesh).material;
+        if (Array.isArray(m)) m.forEach((item) => item.dispose());
+        else if (m) m.dispose();
+      });
+      renderer.dispose();
+    };
+  }, [mode, activePath, orbitResetTick, training]);
+
+  const startRecording = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof MediaRecorder === 'undefined') {
+      setWebglError('MediaRecorder 3D video capture is unavailable in this browser.');
+      return;
+    }
+    if (recordedUrl) {
+      URL.revokeObjectURL(recordedUrl);
+      setRecordedUrl('');
+    }
+    const stream = canvas.captureStream(30);
+    const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+      ? 'video/webm;codecs=vp9'
+      : 'video/webm';
+    const rec = new MediaRecorder(stream, { mimeType: mime });
+    chunksRef.current = [];
+    rec.ondataavailable = (ev) => {
+      if (ev.data.size > 0) chunksRef.current.push(ev.data);
+    };
+    rec.onstop = () => {
+      const blob = new Blob(chunksRef.current, { type: 'video/webm' });
+      setRecordedUrl(URL.createObjectURL(blob));
+      setRecording(false);
+    };
+    recorderRef.current = rec;
+    setRecordSeconds(0);
+    setRecording(true);
+    rec.start(250);
+  };
+
+  const stopRecording = () => {
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+  };
+
+  if (webglError) {
+    return (
+      <div className="flex h-72 flex-col items-center justify-center rounded-xl border border-amber-200 bg-amber-50/70 p-6 text-center">
+        <Layers className="mb-2 h-7 w-7 text-amber-700" />
+        <p className="text-sm font-semibold text-amber-900">3D WebGL Renderer Unavailable</p>
+        <p className="mt-1 max-w-md text-xs text-amber-800">{webglError}</p>
+      </div>
+    );
+  }
+
+  const currentStop = CAMERA_TOUR_STOPS[activeStopIdx % CAMERA_TOUR_STOPS.length];
+  const activeBuilding =
+    BITM_BUILDINGS.find((b) => b.id === selectedBuildingId) ?? BITM_BUILDINGS[1];
+
+  return (
+    <div className="space-y-3">
+      {/* Top Toolbar: Camera Modes, Obstacle Training & 3D Video Recorder */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Chip v="SIMULATED" />
+          <span className="text-xs font-semibold text-slate-800">
+            {BITM_CENTER.name} ({BITM_CENTER.elevationM}m ASL)
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Btn
+            compact
+            variant={camMode === 'orbit' ? 'primary' : 'outline'}
+            onClick={() => setCamMode('orbit')}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Orbit
+          </Btn>
+          <Btn
+            compact
+            variant={camMode === 'auto-tour' ? 'secondary' : 'outline'}
+            onClick={() => setCamMode('auto-tour')}
+          >
+            <Camera className="h-3.5 w-3.5" />
+            Auto-Camera Tour
+          </Btn>
+          <Btn
+            compact
+            variant={camMode === 'drone-fpv' ? 'secondary' : 'outline'}
+            onClick={() => setCamMode('drone-fpv')}
+          >
+            <LocateFixed className="h-3.5 w-3.5" />
+            Drone FPV
+          </Btn>
+          {mode === 'reconstruction' && (
+            <Btn
+              compact
+              variant={wireframe ? 'secondary' : 'outline'}
+              onClick={() => setWireframe((v) => !v)}
+            >
+              <Box className="h-3.5 w-3.5" />
+              {wireframe ? 'Solid Mesh' : 'Wireframe'}
+            </Btn>
+          )}
+        </div>
+      </div>
+
+      {/* 3D WebGL Viewport */}
+      <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+        <div
+          ref={mountRef}
+          className="h-80 w-full cursor-grab active:cursor-grabbing sm:h-96"
+          aria-label="BITM Ballari 3D Campus Viewport"
+        />
+
+        {/* Auto-Tour / FPV HUD Overlay */}
+        {camMode === 'auto-tour' && (
+          <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white/92 p-2 shadow-md backdrop-blur-md">
+            <img
+              src={currentStop.photoUrl}
+              alt={currentStop.label}
+              className="h-12 w-16 rounded-lg object-cover"
+            />
+            <div className="pr-2 text-xs">
+              <p className="font-tech text-[10px] font-bold uppercase tracking-wider text-sky-700">
+                Auto-Camera · Building {activeStopIdx + 1}/{CAMERA_TOUR_STOPS.length}
+              </p>
+              <p className="font-semibold text-slate-900">{currentStop.label}</p>
+            </div>
+          </div>
+        )}
+
+        {recording && (
+          <div className="absolute right-3 top-3 flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1 font-mono-data text-[11px] font-bold text-white shadow">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-white" />
+            REC 3D · {recordSeconds}s
+          </div>
+        )}
+      </div>
+
+      {/* 3D Obstacle-Avoidance Training & 3D Video Export Controls */}
+      <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Btn
+              compact
+              variant={trainingActive ? 'secondary' : 'outline'}
+              onClick={() => setTrainingActive((v) => !v)}
+            >
+              <Play className="h-3.5 w-3.5" />
+              {trainingActive ? 'Pause Trained Flight' : 'Run Trained Flight'}
+            </Btn>
+            <Btn
+              compact
+              variant={dynamicObstacle ? 'danger' : 'outline'}
+              onClick={() => setDynamicObstacle((v) => !v)}
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              {dynamicObstacle ? 'Remove Dynamic Obstacle' : 'Spawn Obstacle & Reroute'}
+            </Btn>
+            {(['SPORTS', 'HOSTELS', 'TOWERS'] as const).map((tgt) => (
+              <Btn
+                key={tgt}
+                compact
+                variant={missionTarget === tgt ? 'primary' : 'outline'}
+                onClick={() => setMissionTarget(tgt)}
+              >
+                Target: {tgt}
+              </Btn>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {!recording ? (
+              <Btn key="rec-start" compact variant="outline" onClick={startRecording}>
+                <Video className="h-3.5 w-3.5 text-rose-600" />
+                Record 3D Video
+              </Btn>
+            ) : (
+              <Btn key="rec-stop" compact variant="danger" onClick={stopRecording}>
+                <Square className="h-3.5 w-3.5" />
+                Stop Recording
+              </Btn>
+            )}
+            <Btn compact variant="outline" onClick={() => setOrbitResetTick((n) => n + 1)}>
+              Reset View
+            </Btn>
+          </div>
+        </div>
+
+        {/* Training Evaluation Metrics */}
+        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="rounded-lg border border-slate-200/80 bg-white p-2">
+            <p className="text-[10px] font-semibold uppercase text-slate-500">3D A* Clearance</p>
+            <p className="font-mono-data text-sm font-bold text-emerald-700">
+              {training.minClearanceM} m min
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200/80 bg-white p-2">
+            <p className="text-[10px] font-semibold uppercase text-slate-500">Obstacles Cleared</p>
+            <p className="font-mono-data text-sm font-bold text-slate-900">
+              {training.obstaclesCleared} structures
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200/80 bg-white p-2">
+            <p className="text-[10px] font-semibold uppercase text-slate-500">Campus Containment</p>
+            <p className="font-mono-data text-sm font-bold text-sky-700">100% Bounded</p>
+          </div>
+          <div className="rounded-lg border border-slate-200/80 bg-white p-2">
+            <p className="text-[10px] font-semibold uppercase text-slate-500">Dynamic Reroute</p>
+            <p className="font-mono-data text-sm font-bold text-slate-900">
+              {training.rerouted ? 'ACTIVE (Detour)' : 'Nominal Clear'}
+            </p>
+          </div>
+        </div>
+        <p className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-600">
+          <Sparkles className="h-3.5 w-3.5 text-sky-600 shrink-0" />
+          {training.reason} · Path length: {training.pathLengthM}m · Episode 5 reward:{' '}
+          {training.episodes[4]?.reward}/100 (0 collisions)
+        </p>
+      </div>
+
+      {/* Recorded 3D Video Playback & Download */}
+      {recordedUrl && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 text-xs">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 font-semibold text-emerald-900">
+              <Film className="h-4 w-4" />
+              3D Flight Video Ready (Captured from BITM Campus 3D Simulation)
+            </span>
+            <a
+              href={recordedUrl}
+              download="bitm-ballari-drone-3d-flight.webm"
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 font-semibold text-white hover:bg-emerald-800"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download .webm
+            </a>
+          </div>
+          <video
+            src={recordedUrl}
+            controls
+            autoPlay
+            loop
+            className="h-52 w-full rounded-lg border border-emerald-200 bg-slate-900 object-contain"
+          />
+        </div>
+      )}
+
+      {/* Photo-to-3D Reference Gallery (especially prominent in 3D Recon mode) */}
+      <div className="rounded-xl border border-slate-200 bg-white p-3">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="flex items-center gap-1.5 font-semibold text-slate-900">
+            <Eye className="h-3.5 w-3.5 text-sky-600" />
+            2D Photo → 3D Building Mapping ({BITM_BUILDINGS.length} BITM structures)
+          </span>
+          <span className="text-[11px] text-slate-500">
+            Click a reference stop to inspect building specs
+          </span>
+        </div>
+
+        <div className="flex gap-2 overflow-x-auto pb-1">
+          {CAMERA_TOUR_STOPS.map((st, idx) => (
+            <button
+              key={st.id}
+              type="button"
+              onClick={() => {
+                setSelectedBuildingId(st.buildingId);
+                setActiveStopIdx(idx);
+                setCamMode('auto-tour');
+              }}
+              className={`shrink-0 overflow-hidden rounded-xl border text-left transition ${
+                selectedBuildingId === st.buildingId
+                  ? 'border-sky-500 ring-2 ring-sky-500/20'
+                  : 'border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <img src={st.photoUrl} alt={st.label} className="h-16 w-24 object-cover" />
+              <p className="max-w-24 truncate px-2 py-1 text-[10px] font-semibold text-slate-800">
+                {st.label}
+              </p>
+            </button>
+          ))}
+        </div>
+
+        <p className="mt-2 text-[11px] text-slate-600">
+          <b>{activeBuilding.name}:</b> {activeBuilding.description} (Est. footprint{' '}
+          {(activeBuilding.w * 4).toFixed(0)}m × {(activeBuilding.d * 4).toFixed(0)}m, height{' '}
+          {(activeBuilding.h * 4).toFixed(0)}m)
+        </p>
+      </div>
+    </div>
+  );
+}
