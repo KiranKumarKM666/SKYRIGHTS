@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, Bot, Mic, MicOff, Send, ShieldCheck, Volume2, X } from 'lucide-react';
-import { queryCopilot } from '../store';
+import { queryCopilotAsync } from '../store';
 import { Btn, inp } from '../ui';
 
 interface CopilotMessage {
@@ -48,10 +48,11 @@ export function CopilotDrawer({ open, onClose }: { open: boolean; onClose: () =>
     typeof window !== 'undefined' &&
     ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window);
 
-  const ask = (text: string) => {
+  const ask = async (text: string) => {
     const clean = text.trim();
     if (!clean) return;
-    const answer = queryCopilot(clean);
+    setQuery('');
+    const answer = await queryCopilotAsync(clean);
     setMessages((prev) => [
       ...prev,
       { id: Date.now(), role: 'user', text: clean },
@@ -63,7 +64,6 @@ export function CopilotDrawer({ open, onClose }: { open: boolean; onClose: () =>
         action: answer.suggestedRoute,
       },
     ]);
-    setQuery('');
   };
 
   const speak = (text: string) => {

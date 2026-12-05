@@ -12,8 +12,8 @@ import {
   Users,
   Volume2,
 } from 'lucide-react';
-import { api, type Role } from '../store';
-import { Btn, Card, Chip, useRevealRef } from '../ui';
+import { api, useBackendMode, type Role } from '../store';
+import { Btn, Card, Chip, pushToast, useRevealRef } from '../ui';
 
 const ROLE_CARDS: {
   role: Role;
@@ -110,10 +110,17 @@ const RESEARCH_MATRIX = [
 ];
 
 export function LandingPage() {
+  const backendMode = useBackendMode();
   const [heroImgOk, setHeroImgOk] = useState(true);
   const [scrollY, setScrollY] = useState(0);
   const pillarsRef = useRevealRef();
   const researchRef = useRevealRef();
+
+  const handleLogin = (role: Role) => {
+    Promise.resolve(api.login(role)).catch((e) => {
+      pushToast('error', (e as Error).message || 'Sign-in failed');
+    });
+  };
 
   useEffect(() => {
     const onScroll = () => setScrollY(Math.min(180, window.scrollY));
@@ -137,6 +144,15 @@ export function LandingPage() {
               <span className="ml-2 hidden rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-tech text-[10px] font-semibold uppercase tracking-wider text-amber-800 sm:inline-block">
                 Simulation Mode
               </span>
+              <span
+                className={`ml-1.5 hidden rounded-full border px-2.5 py-0.5 font-tech text-[10px] font-semibold uppercase tracking-wider sm:inline-block ${
+                  backendMode === 'live'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : 'border-slate-200 bg-slate-100 text-slate-600'
+                }`}
+              >
+                {backendMode === 'live' ? 'FastAPI + SQLite Live' : 'Local Fixture Mode'}
+              </span>
             </div>
           </div>
 
@@ -153,7 +169,7 @@ export function LandingPage() {
             >
               Research Basis
             </a>
-            <Btn compact onClick={() => api.login('authority')}>
+            <Btn compact onClick={() => handleLogin('authority')}>
               Launch Authority Console
               <ArrowRight className="h-3.5 w-3.5" />
             </Btn>
@@ -210,14 +226,14 @@ export function LandingPage() {
             </div>
 
             <div className="mt-8 flex flex-wrap gap-3">
-              <Btn onClick={() => api.login('operator')}>
+              <Btn onClick={() => handleLogin('operator')}>
                 Enter as Operator
                 <ArrowRight className="h-4 w-4" />
               </Btn>
-              <Btn variant="outline" onClick={() => api.login('resident')}>
+              <Btn variant="outline" onClick={() => handleLogin('resident')}>
                 Enter as Resident
               </Btn>
-              <Btn variant="outline" onClick={() => api.login('presenter')}>
+              <Btn variant="outline" onClick={() => handleLogin('presenter')}>
                 Open Presenter Demo Lab
               </Btn>
             </div>
@@ -260,7 +276,7 @@ export function LandingPage() {
 
               <div className="mt-5 space-y-3 border-t border-slate-100 pt-3">
                 <p className="text-[11px] text-slate-500">Guardrail: {rc.boundary}</p>
-                <Btn className="w-full" onClick={() => api.login(rc.role)}>
+                <Btn className="w-full" onClick={() => handleLogin(rc.role)}>
                   Sign in as {rc.role}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </Btn>

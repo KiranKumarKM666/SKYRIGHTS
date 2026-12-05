@@ -1,7 +1,14 @@
-// Local deterministic fixture backend mirroring TRD v1 API rules:
-// RBAC, mission versioning, atomic reservations, freshness checks, stale telemetry, and audit trail.
-// The UI never decides eligibility; it invokes these state-guarded methods.
+// Authoritative FastAPI + SQLite client bridge with deterministic local-fixture fallback.
+// The UI never decides eligibility; it invokes backend endpoints or fixture guards.
 import { useSyncExternalStore } from 'react';
+import {
+  HttpApiError,
+  apiFetch,
+  buildWsUrl,
+  type BackendMode,
+  type WsSnapshotMsg,
+  type WsTelemetryBatch,
+} from './apiClient';
 import {
   PATHS,
   computePriorityBreakdown,
@@ -24,7 +31,18 @@ import type {
   Zone,
 } from './types';
 
-export type { Role, Mission, AppState, TelemetryHealth, PathId, AltitudeBandId, UrgencyKind, Zone, Complaint };
+export type {
+  Role,
+  Mission,
+  AppState,
+  TelemetryHealth,
+  PathId,
+  AltitudeBandId,
+  UrgencyKind,
+  Zone,
+  Complaint,
+  BackendMode,
+};
 export { PATHS, evaluateAltitudeProfiles, evaluateRouteCandidates, computePriorityBreakdown, toLatLon };
 
 export class ApiError extends Error {
@@ -249,13 +267,141 @@ function createSeed(): AppState {
 
 let s: AppState = createSeed();
 const listeners = new Set<() => void>();
+const modeListeners = new Set<() => void>();
 let auditSeq = 2;
+let backendMode: BackendMode = import.meta.env.VITEST ? 'offline' : 'checking';
+let sessionToken: string | null = null;
+let wsConn: WebSocket | null = null;
+
+const notifyAll = (): void => {
+  listeners.forEach((l) => l());
+};
+
+const setBackendMode = (next: BackendMode): void => {
+  if (backendMode === next) return;
+  backendMode = next;
+  modeListeners.forEach((l) => l());
+};
+
+const applyRemoteState = (next: AppState): void => {
+  s = next;
+  notifyAll();
+};
+
+const closeTelemetryWs = (): void => {
+  if (wsConn) {
+    wsConn.close();
+    wsConn = null;
+  }
+};
+
+const ensureTelemetryWs = (): void => {
+  if (
+    backendMode !== 'live' ||
+    typeof WebSocket === 'undefined' ||
+    !s.user ||
+    !['operator', 'authority', 'presenter'].includes(s.user.role)
+  ) {
+    closeTelemetryWs();
+    return;
+  }
+  if (wsConn && (wsConn.readyState === WebSocket.OPEN || wsConn.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  try {
+    const ws = new WebSocket(buildWsUrl(sessionToken));
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data)) as WsSnapshotMsg | WsTelemetryBatch;
+        if (msg.type === 'snapshot' && msg.state) {
+          applyRemoteState(msg.state);
+        } else if (msg.type === 'telemetry_batch' && Array.isArray(msg.updates)) {
+          const draft = structuredClone(s);
+          draft.now = msg.now || Date.now();
+          let needRefresh = false;
+          for (const u of msg.updates) {
+            const normX = Math.max(5, Math.min(95, 50 + (u.longitude - 76.8504) / (0.000037 * 0.68)));
+            const normY = Math.max(5, Math.min(95, 50 - (u.latitude - 15.1683) / (0.000036 * 0.56)));
+            draft.tele[u.drone_id] = {
+              last: [normX, normY],
+              lat: u.latitude,
+              lon: u.longitude,
+              altitudeM: u.altitude_m,
+              altitudeDatum: u.altitude_datum,
+              accuracyM: null,
+              lastAt: draft.now,
+              seq: u.sequence,
+              source: 'SIMULATED',
+            };
+            const m = draft.missions.find((x) => x.id === u.mission_id);
+            if (m && m.status === 'SIM_ACTIVE') {
+              m.progress = Math.min(1, Number((m.progress + 0.08).toFixed(3)));
+              if (m.progress >= 1) needRefresh = true;
+            }
+          }
+          s = draft;
+          notifyAll();
+          if (needRefresh) {
+            void apiFetch<AppState>('/api/v1/state', { token: sessionToken })
+              .then(applyRemoteState)
+              .catch(() => undefined);
+          }
+        }
+      } catch {
+        // Ignore malformed WS message
+      }
+    };
+    ws.onclose = () => {
+      if (wsConn === ws) wsConn = null;
+    };
+    wsConn = ws;
+  } catch {
+    wsConn = null;
+  }
+};
+
+let bridgePromise: Promise<void> | null = null;
+
+export function initBackendBridge(): Promise<void> {
+  if (import.meta.env.VITEST) return Promise.resolve();
+  if (bridgePromise) return bridgePromise;
+  bridgePromise = (async () => {
+    try {
+      await apiFetch('/api/v1/health', { timeoutMs: 2500 });
+      setBackendMode('live');
+      const st = await apiFetch<AppState>('/api/v1/state', { token: sessionToken, timeoutMs: 4000 });
+      applyRemoteState(st);
+      ensureTelemetryWs();
+    } catch {
+      setBackendMode('offline');
+      closeTelemetryWs();
+    }
+  })();
+  return bridgePromise;
+}
+
+async function ensureBridgeReady(): Promise<void> {
+  if (backendMode === 'checking') {
+    await initBackendBridge();
+  }
+}
+
+async function remoteStateCall(path: string, method: string, body?: unknown): Promise<void> {
+  try {
+    const st = await apiFetch<AppState>(path, { method, body, token: sessionToken });
+    applyRemoteState(st);
+    ensureTelemetryWs();
+  } catch (e) {
+    if (e instanceof HttpApiError) throw new ApiError(e.code, e.message);
+    throw e;
+  }
+}
 
 const mut = (fn: (draft: AppState) => void): void => {
   const draft = structuredClone(s);
   fn(draft);
   s = draft;
-  listeners.forEach((l) => l());
+  notifyAll();
 };
 
 const log = (d: AppState, ev: string, reason = '', entityId = 'system'): void => {
@@ -382,25 +528,64 @@ export const health = (d: AppState, id: string): TelemetryHealth => {
 };
 
 export const api = {
-  login(role: Role) {
-    const names: Record<Role, { id: string; name: string }> = {
-      resident: { id: 'res1', name: 'Ananya Rao (Resident)' },
-      operator: { id: 'op1', name: 'Vikram Nair (Fleet Operator)' },
-      authority: { id: 'auth1', name: 'Dr. Meera Iyer (Demo Authority)' },
-      presenter: { id: 'pres1', name: 'Demo Presenter' },
-    };
-    mut((d) => {
-      d.user = {
-        id: names[role].id,
-        name: names[role].name,
-        role,
-        neighborhoodId: 'nb-bitm-core',
+  login(role: Role): void | Promise<void> {
+    if (import.meta.env.VITEST) {
+      const names: Record<Role, { id: string; name: string }> = {
+        resident: { id: 'res1', name: 'Ananya Rao (Resident)' },
+        operator: { id: 'op1', name: 'Vikram Nair (Fleet Operator)' },
+        authority: { id: 'auth1', name: 'Dr. Meera Iyer (Demo Authority)' },
+        presenter: { id: 'pres1', name: 'Demo Presenter' },
       };
-      log(d, 'SESSION_STARTED', `Signed in as ${role}`, names[role].id);
+      mut((d) => {
+        d.user = {
+          id: names[role].id,
+          name: names[role].name,
+          role,
+          neighborhoodId: 'nb-bitm-core',
+        };
+        log(d, 'SESSION_STARTED', `Signed in as ${role}`, names[role].id);
+      });
+      return;
+    }
+    return ensureBridgeReady().then(() => {
+      if (backendMode === 'live') {
+        return apiFetch<{ token: string; state: AppState }>('/api/v1/auth/login', {
+          method: 'POST',
+          body: { role },
+        }).then((res) => {
+          sessionToken = res.token;
+          applyRemoteState(res.state);
+          ensureTelemetryWs();
+        });
+      }
+      const names: Record<Role, { id: string; name: string }> = {
+        resident: { id: 'res1', name: 'Ananya Rao (Resident)' },
+        operator: { id: 'op1', name: 'Vikram Nair (Fleet Operator)' },
+        authority: { id: 'auth1', name: 'Dr. Meera Iyer (Demo Authority)' },
+        presenter: { id: 'pres1', name: 'Demo Presenter' },
+      };
+      mut((d) => {
+        d.user = {
+          id: names[role].id,
+          name: names[role].name,
+          role,
+          neighborhoodId: 'nb-bitm-core',
+        };
+        log(d, 'SESSION_STARTED', `Signed in as ${role}`, names[role].id);
+      });
     });
   },
 
-  logout() {
+  logout(): void | Promise<void> {
+    if (backendMode === 'live') {
+      const tok = sessionToken;
+      sessionToken = null;
+      closeTelemetryWs();
+      return apiFetch<{ state: AppState }>('/api/v1/auth/logout', {
+        method: 'POST',
+        token: tok,
+      }).then((res) => applyRemoteState(res.state));
+    }
     mut((d) => {
       if (d.user) log(d, 'SESSION_ENDED', d.user.role, d.user.id);
       d.user = null;
@@ -412,7 +597,10 @@ export const api = {
     name: string,
     limit: number,
     opts?: { model?: string; weightKg?: number; enduranceMin?: number }
-  ) {
+  ): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall('/api/v1/drones', 'POST', { id, name, limit, ...opts });
+    }
     need('operator');
     mut((d) => {
       const cleanId = id.trim();
@@ -448,7 +636,10 @@ export const api = {
     evidenceRef?: string;
     cameraRequired?: boolean;
     altitudeBand?: AltitudeBandId;
-  }) {
+  }): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall('/api/v1/missions', 'POST', i);
+    }
     need('operator');
     mut((d) => {
       const dr = d.drones.find((x) => x.id === i.droneId);
@@ -492,7 +683,10 @@ export const api = {
     });
   },
 
-  assess(id: string) {
+  assess(id: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/assess`, 'POST');
+    }
     need('operator', 'authority');
     mut((d) => {
       const m = findMission(d, id);
@@ -509,7 +703,10 @@ export const api = {
     });
   },
 
-  selectPath(id: string, pathId: PathId) {
+  selectPath(id: string, pathId: PathId): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/path`, 'POST', { pathId });
+    }
     need('operator');
     mut((d) => {
       const m = findMission(d, id);
@@ -525,7 +722,12 @@ export const api = {
     });
   },
 
-  selectAltitude(id: string, band: AltitudeBandId) {
+  selectAltitude(id: string, band: AltitudeBandId): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/altitude`, 'POST', {
+        altitudeBand: band,
+      });
+    }
     need('operator');
     mut((d) => {
       const m = findMission(d, id);
@@ -546,7 +748,12 @@ export const api = {
     });
   },
 
-  accept(id: string, chosenPath?: PathId) {
+  accept(id: string, chosenPath?: PathId): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/accept`, 'POST', {
+        chosenPath: chosenPath ?? null,
+      });
+    }
     need('operator');
     mut((d) => {
       const m = findMission(d, id);
@@ -573,7 +780,10 @@ export const api = {
     });
   },
 
-  verifyUrgency(id: string) {
+  verifyUrgency(id: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/verify`, 'POST');
+    }
     need('authority');
     mut((d) => {
       const m = findMission(d, id);
@@ -584,7 +794,10 @@ export const api = {
     });
   },
 
-  reserve(id: string) {
+  reserve(id: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/reserve`, 'POST');
+    }
     need('authority');
     let fail = '';
     mut((d) => {
@@ -626,7 +839,10 @@ export const api = {
     if (fail) throw new ApiError(409, fail);
   },
 
-  start(id: string) {
+  start(id: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/start`, 'POST');
+    }
     need('operator');
     mut((d) => {
       const m = findMission(d, id);
@@ -665,7 +881,10 @@ export const api = {
     });
   },
 
-  cancel(id: string) {
+  cancel(id: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/missions/${encodeURIComponent(id)}/cancel`, 'POST');
+    }
     need('operator', 'authority');
     mut((d) => {
       const m = findMission(d, id);
@@ -681,7 +900,10 @@ export const api = {
     });
   },
 
-  setCapacity(n: number) {
+  setCapacity(n: number): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall('/api/v1/neighborhoods/policy', 'PUT', { capacity: n });
+    }
     need('authority');
     mut((d) => {
       if (!(n >= 0) || !Number.isFinite(n)) throw new ApiError(422, 'Invalid capacity');
@@ -697,7 +919,10 @@ export const api = {
     quiet?: string;
     noiseTolerance?: 'Strict' | 'Balanced' | 'Permissive';
     cameraPolicy?: 'Transit-only blur' | 'No residential recording' | 'Authorized audit only';
-  }) {
+  }): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall('/api/v1/neighborhoods/policy', 'PUT', updates);
+    }
     need('authority');
     mut((d) => {
       if (updates.capacity !== undefined) {
@@ -732,7 +957,10 @@ export const api = {
       noiseTolerance?: 'Strict' | 'Balanced' | 'Permissive';
       cameraRule?: string;
     }
-  ) {
+  ): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall('/api/v1/preferences', 'POST', { note, ...opts });
+    }
     need('resident');
     mut((d) => {
       const clean = note.trim();
@@ -750,7 +978,10 @@ export const api = {
     });
   },
 
-  setZone(on: boolean, zoneId = 'Z-1') {
+  setZone(on: boolean, zoneId = 'Z-1'): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/zones/${encodeURIComponent(zoneId)}`, 'POST', { active: on });
+    }
     need('authority', 'presenter');
     mut((d) => {
       const target = d.zones.find((z) => z.id === zoneId) ?? d.zones[0];
@@ -800,7 +1031,10 @@ export const api = {
     occurredAt: string;
     area: string;
     description: string;
-  }) {
+  }): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall('/api/v1/complaints', 'POST', input);
+    }
     need('resident');
     mut((d) => {
       if (!input.area.trim() || !input.description.trim()) {
@@ -837,7 +1071,13 @@ export const api = {
     });
   },
 
-  reviewComplaint(id: string, status: Complaint['status'], resolutionNote: string) {
+  reviewComplaint(id: string, status: Complaint['status'], resolutionNote: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/complaints/${encodeURIComponent(id)}`, 'PATCH', {
+        status,
+        resolutionNote,
+      });
+    }
     need('authority');
     mut((d) => {
       const c = d.complaints.find((x) => x.id === id);
@@ -850,7 +1090,16 @@ export const api = {
     });
   },
 
-  createPairing(droneId: string): string {
+  createPairing(droneId: string): string | Promise<string> {
+    if (backendMode === 'live') {
+      return apiFetch<{ pairingId: string; state: AppState }>(
+        `/api/v1/drones/${encodeURIComponent(droneId)}/pair`,
+        { method: 'POST', token: sessionToken }
+      ).then((res) => {
+        applyRemoteState(res.state);
+        return res.pairingId;
+      });
+    }
     need('operator');
     let pairingId = '';
     mut((d) => {
@@ -876,7 +1125,14 @@ export const api = {
     return pairingId;
   },
 
-  grantTrackerConsent(pairingId: string, granted: boolean) {
+  grantTrackerConsent(pairingId: string, granted: boolean): void | Promise<void> {
+    if (backendMode === 'live') {
+      return apiFetch(`/api/v1/tracker/${encodeURIComponent(pairingId)}/consent`, {
+        method: 'POST',
+        body: { granted },
+        token: sessionToken,
+      }).then(() => undefined);
+    }
     mut((d) => {
       const p = d.pairings.find((x) => x.id === pairingId);
       if (!p) throw new ApiError(404, 'Pairing link not found or expired');
@@ -896,7 +1152,13 @@ export const api = {
   pushTrackerLocation(
     pairingId: string,
     coords: { lat: number; lon: number; accuracyM: number | null }
-  ) {
+  ): void | Promise<void> {
+    if (backendMode === 'live') {
+      return apiFetch(`/api/v1/tracker/${encodeURIComponent(pairingId)}/location`, {
+        method: 'POST',
+        body: coords,
+      }).then(() => undefined);
+    }
     mut((d) => {
       const p = d.pairings.find((x) => x.id === pairingId);
       if (!p) throw new ApiError(404, 'Pairing link not found');
@@ -929,7 +1191,10 @@ export const api = {
     });
   },
 
-  revokePairing(pairingId: string) {
+  revokePairing(pairingId: string): void | Promise<void> {
+    if (backendMode === 'live') {
+      return remoteStateCall(`/api/v1/pairings/${encodeURIComponent(pairingId)}/revoke`, 'POST');
+    }
     need('operator', 'authority');
     mut((d) => {
       const p = d.pairings.find((x) => x.id === pairingId);
@@ -941,6 +1206,18 @@ export const api = {
   },
 
   async refreshWeather(): Promise<void> {
+    if (backendMode === 'live') {
+      try {
+        const res = await apiFetch<{ state: AppState }>('/api/v1/weather/refresh', {
+          method: 'POST',
+          token: sessionToken,
+        });
+        applyRemoteState(res.state);
+        return;
+      } catch {
+        // Fallback to direct keyless Open-Meteo or cached weather below
+      }
+    }
     if (import.meta.env.VITE_WEATHER_ENABLED === 'false') {
       mut((d) => {
         d.weather = {
@@ -990,6 +1267,12 @@ export const api = {
   },
 
   tick(now = Date.now()) {
+    if (backendMode === 'live') {
+      mut((d) => {
+        d.now = now;
+      });
+      return;
+    }
     mut((d) => {
       d.now = now;
       if (d.frozen) return;
@@ -1038,14 +1321,20 @@ export const api = {
   },
 
   demo: {
-    reset() {
+    reset(): void | Promise<void> {
+      if (backendMode === 'live') {
+        return remoteStateCall('/api/v1/demo/reset', 'POST');
+      }
       need('presenter');
       const u = s.user;
       s = createSeed();
       s.user = u;
-      listeners.forEach((l) => l());
+      notifyAll();
     },
-    conflict() {
+    conflict(): void | Promise<void> {
+      if (backendMode === 'live') {
+        return remoteStateCall('/api/v1/demo/conflict', 'POST');
+      }
       need('presenter');
       mut((d) => {
         d.n += 2;
@@ -1092,14 +1381,20 @@ export const api = {
         log(d, 'DEMO_CONFLICT_SEEDED', 'M-101 vs M-102 competing for capacity', 'M-102');
       });
     },
-    freeze(on: boolean) {
+    freeze(on: boolean): void | Promise<void> {
+      if (backendMode === 'live') {
+        return remoteStateCall('/api/v1/demo/freeze', 'POST', { enabled: on });
+      }
       need('presenter');
       mut((d) => {
         d.frozen = on;
         log(d, on ? 'TELEMETRY_FROZEN' : 'TELEMETRY_RESUMED', 'Presenter telemetry toggle');
       });
     },
-    expireZone(expired: boolean) {
+    expireZone(expired: boolean): void | Promise<void> {
+      if (backendMode === 'live') {
+        return remoteStateCall('/api/v1/demo/expire-zone', 'POST', { enabled: expired });
+      }
       need('presenter', 'authority');
       mut((d) => {
         const z = d.zones[0];
@@ -1116,7 +1411,10 @@ export const api = {
         );
       });
     },
-    triggerDeviation() {
+    triggerDeviation(): void | Promise<void> {
+      if (backendMode === 'live') {
+        return remoteStateCall('/api/v1/demo/deviation', 'POST');
+      }
       need('presenter', 'authority');
       mut((d) => {
         const active =
@@ -1231,7 +1529,41 @@ export function queryCopilot(promptText: string): {
   };
 }
 
+export async function queryCopilotAsync(promptText: string): Promise<{
+  summary: string;
+  facts: string[];
+  suggestedRoute?: { label: string; to: string };
+}> {
+  if (backendMode === 'live' && sessionToken) {
+    try {
+      return await apiFetch<{
+        summary: string;
+        facts: string[];
+        suggestedRoute?: { label: string; to: string };
+      }>('/api/v1/copilot/query', {
+        method: 'POST',
+        body: { query: promptText },
+        token: sessionToken,
+      });
+    } catch {
+      // Deterministic grounded fallback per TRD T14
+    }
+  }
+  return queryCopilot(promptText);
+}
+
 export const getState = (): AppState => s;
+
+export const useBackendMode = (): BackendMode =>
+  useSyncExternalStore(
+    (fn) => {
+      modeListeners.add(fn);
+      return () => {
+        modeListeners.delete(fn);
+      };
+    },
+    () => backendMode
+  );
 
 export const useS = (): AppState =>
   useSyncExternalStore(

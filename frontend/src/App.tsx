@@ -27,8 +27,8 @@ import {
 } from 'lucide-react';
 import { CopilotDrawer } from './components/CopilotDrawer';
 import * as P from './pages';
-import { api, useS, type Role } from './store';
-import { Btn, EmptyState, PanelErrorBoundary, ToastHost } from './ui';
+import { api, initBackendBridge, useBackendMode, useS, type Role } from './store';
+import { Btn, EmptyState, PanelErrorBoundary, ToastHost, pushToast } from './ui';
 
 interface NavItem {
   to: string;
@@ -69,6 +69,7 @@ const NAV: Record<Role, NavItem[]> = {
 
 function Shell() {
   const s = useS();
+  const backendMode = useBackendMode();
   const u = s.user!;
   const nav = NAV[u.role];
   const loc = useLocation();
@@ -154,7 +155,11 @@ function Shell() {
           compact
           variant="outline"
           className="mt-3 w-full"
-          onClick={api.logout}
+          onClick={() => {
+            Promise.resolve(api.logout()).catch((e) =>
+              pushToast('error', (e as Error).message || 'Sign out error')
+            );
+          }}
         >
           <LogOut className="h-3.5 w-3.5" />
           Sign out / Switch role
@@ -194,8 +199,16 @@ function Shell() {
                 <Menu className="h-5 w-5" />
               </button>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-                <span className="rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 font-tech text-[11px] font-semibold uppercase tracking-wide text-sky-800">
-                  Local Fixtures · Simulated
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 font-tech text-[11px] font-semibold uppercase tracking-wide ${
+                    backendMode === 'live'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  {backendMode === 'live'
+                    ? 'FastAPI + SQLite · Live'
+                    : 'Offline Fixture Fallback · Simulated'}
                 </span>
                 {reviewCount > 0 && (
                   <Link
@@ -273,6 +286,7 @@ export default function App() {
   const s = useS();
 
   useEffect(() => {
+    void initBackendBridge();
     const t = setInterval(() => api.tick(), 1000);
     return () => clearInterval(t);
   }, []);

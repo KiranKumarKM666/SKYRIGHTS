@@ -116,17 +116,17 @@ describe('SkyRights 3.0 deterministic fixture service', () => {
     expect(high?.permitted).toBe(false);
   });
 
-  it('enforces Mobile GPS consent and revocation (T16)', () => {
+  it('enforces Mobile GPS consent and revocation (T16)', async () => {
     as('operator');
-    const pid = api.createPairing('UAV-001');
+    const pid = await api.createPairing('UAV-001');
     expect(() =>
       api.pushTrackerLocation(pid, { lat: 12.95, lon: 77.62, accuracyM: 12 })
     ).toThrow(/consent/);
-    api.grantTrackerConsent(pid, true);
-    api.pushTrackerLocation(pid, { lat: 12.95, lon: 77.62, accuracyM: 12 });
+    await api.grantTrackerConsent(pid, true);
+    await api.pushTrackerLocation(pid, { lat: 12.95, lon: 77.62, accuracyM: 12 });
     expect(getState().tele['UAV-001']?.source).toBe('MOBILE_GPS');
     expect(getState().tele['UAV-001']?.altitudeM).toBeNull();
-    api.revokePairing(pid);
+    await api.revokePairing(pid);
     expect(() =>
       api.pushTrackerLocation(pid, { lat: 12.95, lon: 77.62, accuracyM: 12 })
     ).toThrow(/expired or revoked/);

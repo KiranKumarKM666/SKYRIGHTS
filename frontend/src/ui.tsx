@@ -284,9 +284,26 @@ export function Btn({
 export const inp =
   'min-h-11 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 transition duration-150 ease-out focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20';
 
-export function guard(setErr: (s: string) => void, fn: () => void, successMsg?: string): void {
+export function guard(
+  setErr: (s: string) => void,
+  fn: () => unknown,
+  successMsg?: string
+): void {
   try {
-    fn();
+    const out = fn();
+    if (out && typeof (out as Promise<unknown>).then === 'function') {
+      (out as Promise<unknown>)
+        .then(() => {
+          setErr('');
+          if (successMsg) pushToast('success', successMsg);
+        })
+        .catch((e) => {
+          const msg = (e as Error).message || 'Action failed';
+          setErr(msg);
+          pushToast('error', msg);
+        });
+      return;
+    }
     setErr('');
     if (successMsg) pushToast('success', successMsg);
   } catch (e) {

@@ -462,9 +462,7 @@ export function Fleet() {
   const createPairLink = (droneId: string) => {
     guard(
       setErr,
-      () => {
-        api.createPairing(droneId);
-      },
+      () => api.createPairing(droneId),
       `Created 5-minute consenting Mobile GPS pairing for ${droneId}`
     );
   };
@@ -483,19 +481,19 @@ export function Fleet() {
             className={inp}
             placeholder="Drone ID (UAV-003)"
             value={f.id}
-            onChange={(e) => setF({ ...f, id: e.target.value })}
+            onChange={(e) => setF((prev) => ({ ...prev, id: e.target.value }))}
           />
           <input
             className={inp}
             placeholder="Callsign (Survey-3)"
             value={f.name}
-            onChange={(e) => setF({ ...f, name: e.target.value })}
+            onChange={(e) => setF((prev) => ({ ...prev, name: e.target.value }))}
           />
           <input
             className={inp}
             placeholder="Airframe model"
             value={f.model}
-            onChange={(e) => setF({ ...f, model: e.target.value })}
+            onChange={(e) => setF((prev) => ({ ...prev, model: e.target.value }))}
           />
           <input
             className={inp}
@@ -504,7 +502,7 @@ export function Fleet() {
             step={0.5}
             placeholder="Max payload (kg)"
             value={f.limit}
-            onChange={(e) => setF({ ...f, limit: e.target.value })}
+            onChange={(e) => setF((prev) => ({ ...prev, limit: e.target.value }))}
           />
           <Btn
             onClick={() =>

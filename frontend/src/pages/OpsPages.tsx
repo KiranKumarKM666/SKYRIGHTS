@@ -954,14 +954,14 @@ export function Tracker() {
 
   const expired = pairing.revoked || s.now > pairing.expiresAt;
 
-  const startSharing = () => {
+  const startSharing = async () => {
     setErr('');
     if (!navigator.geolocation) {
       setErr('Browser Geolocation API is not supported on this device.');
       return;
     }
     try {
-      api.grantTrackerConsent(pairing.id, true);
+      await api.grantTrackerConsent(pairing.id, true);
     } catch (e) {
       setErr((e as Error).message);
       return;
@@ -970,19 +970,22 @@ export function Tracker() {
     setSharing(true);
     watchRef.current = navigator.geolocation.watchPosition(
       (pos) => {
-        try {
+        void Promise.resolve(
           api.pushTrackerLocation(pairing.id, {
             lat: pos.coords.latitude,
             lon: pos.coords.longitude,
             accuracyM: pos.coords.accuracy ?? null,
+          })
+        )
+          .then(() => {
+            setStatusMsg(
+              `Live MOBILE_GPS: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`
+            );
+          })
+          .catch((e) => {
+            setErr((e as Error).message);
+            setSharing(false);
           });
-          setStatusMsg(
-            `Live MOBILE_GPS: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`
-          );
-        } catch (e) {
-          setErr((e as Error).message);
-          setSharing(false);
-        }
       },
       (geoErr) => {
         setErr(`Location permission denied or unavailable (${geoErr.message}). Sharing inactive.`);
@@ -999,11 +1002,7 @@ export function Tracker() {
     }
     setSharing(false);
     setStatusMsg('Sharing paused.');
-    try {
-      api.grantTrackerConsent(pairing.id, false);
-    } catch {
-      // Ignore if already revoked
-    }
+    void Promise.resolve(api.grantTrackerConsent(pairing.id, false)).catch(() => undefined);
   };
 
   return (
