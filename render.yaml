@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: skyrights-3-bitm
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: SKYRIGHTS_DEMO_MODE
+        value: "true"
+      - key: SKYRIGHTS_WEATHER_ENABLED
+        value: "true"
+      - key: SKYRIGHTS_SESSION_SECRET
+        generateValue: true

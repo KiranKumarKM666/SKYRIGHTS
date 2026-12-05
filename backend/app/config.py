@@ -43,6 +43,9 @@ ALLOWED_ORIGINS = [
     ).split(",")
     if o.strip()
 ]
+_render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+if _render_url and _render_url not in ALLOWED_ORIGINS:
+    ALLOWED_ORIGINS.append(_render_url)
 
 DEMO_MODE = os.getenv("SKYRIGHTS_DEMO_MODE", "true").lower() == "true"
 WEATHER_ENABLED = os.getenv("SKYRIGHTS_WEATHER_ENABLED", "true").lower() == "true"

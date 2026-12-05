@@ -10,6 +10,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import (
@@ -24,10 +25,11 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .config import ALLOWED_ORIGINS, BITM_CENTER, DEMO_MODE
+from .config import ALLOWED_ORIGINS, BASE_DIR, BITM_CENTER, DEMO_MODE
 from .database import get_connection, immediate_tx, init_and_seed
 from .routing import compute_priority_score, interpolate_path, path_intersects_zone, to_latlon, utc_iso_now
 from .security import (
@@ -315,10 +317,12 @@ def login(body: LoginBody, request: Request, response: Response):
         pol = _get_policy(conn)
         _append_audit(conn, row["id"], row["id"], "SESSION_STARTED", f"Signed in as {row['role']}", pol["version"])
 
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
     response.set_cookie(
         key="sr_session",
         value=token,
         httponly=True,
+        secure=is_https,
         samesite="lax",
         path="/",
         max_age=8 * 3600,
@@ -1165,3 +1169,21 @@ async def ws_telemetry(websocket: WebSocket):
         pass
     finally:
         _ws_clients.discard(websocket)
+
+
+# --- Production Static Frontend Serving (Docker / Render unified deploy) ---
+FRONTEND_DIST = (BASE_DIR.parent / "frontend" / "dist").resolve()
+if (FRONTEND_DIST / "index.html").is_file():
+    for _sub in ("assets", "cesium", "campus"):
+        _sub_dir = FRONTEND_DIST / _sub
+        if _sub_dir.is_dir():
+            app.mount(f"/{_sub}", StaticFiles(directory=str(_sub_dir)), name=f"static-{_sub}")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/") or full_path.startswith("ws/"):
+            raise HTTPException(status_code=404, detail="Endpoint not found")
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if full_path and candidate.is_relative_to(FRONTEND_DIST) and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST / "index.html"))

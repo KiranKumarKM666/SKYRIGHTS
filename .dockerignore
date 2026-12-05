@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/.env
+**/.env.*
+!**/.env.example
+**/__pycache__
+**/*.pyc
+**/data
+**/*.db
+**/*.db-*
+**/.git
+**/dummy-non-existing-folder

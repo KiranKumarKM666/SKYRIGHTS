@@ -182,6 +182,16 @@ class SkyRightsApiTests(unittest.TestCase):
         self.assertEqual(r_cop.status_code, 200)
         self.assertIn("policy v1", r_cop.json()["summary"])
 
+    def test_static_spa_serving_and_path_traversal_guard(self) -> None:
+        r_root = self.client.get("/")
+        self.assertEqual(r_root.status_code, 200)
+        self.assertIn("SkyRights 3.0", r_root.text)
+        # Traversal attempt must never expose files outside frontend/dist
+        r_trav = self.client.get("/../../backend/app/config.py")
+        self.assertNotIn("SESSION_SECRET", r_trav.text)
+        r_api_404 = self.client.get("/api/v1/nonexistent")
+        self.assertEqual(r_api_404.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()
