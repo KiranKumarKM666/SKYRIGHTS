@@ -40,6 +40,74 @@ interface Scene3DProps {
 
 type CameraMode = 'orbit' | 'auto-tour' | 'drone-fpv';
 
+interface ArcRoute {
+  pts: THREE.Vector3[];
+  cumLen: number[];
+  totalLen: number;
+}
+
+function buildArcRoute(waypoints: [number, number, number][]): ArcRoute {
+  const pts = waypoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+  const cumLen: number[] = [0];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += pts[i].distanceTo(pts[i - 1]);
+    cumLen.push(total);
+  }
+  return { pts, cumLen, totalLen: total };
+}
+
+function sampleArcRoute(route: ArcRoute, tNorm: number): [THREE.Vector3, THREE.Vector3] {
+  const { pts, cumLen, totalLen } = route;
+  if (pts.length === 0) {
+    return [new THREE.Vector3(-20, 6, 20), new THREE.Vector3(1, 0, -1).normalize()];
+  }
+  if (pts.length === 1 || totalLen < 1e-4) {
+    return [pts[0].clone(), new THREE.Vector3(1, 0, -1).normalize()];
+  }
+  const clamped = Math.max(0, Math.min(1, tNorm));
+  const targetDist = clamped * totalLen;
+  let seg = pts.length - 2;
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (targetDist <= cumLen[i + 1]) {
+      seg = i;
+      break;
+    }
+  }
+  const segStart = cumLen[seg];
+  const segLen = Math.max(1e-5, cumLen[seg + 1] - segStart);
+  const localT = Math.max(0, Math.min(1, (targetDist - segStart) / segLen));
+  const pos = pts[seg].clone().lerp(pts[seg + 1], localT);
+  const dir = pts[seg + 1].clone().sub(pts[seg]);
+  if (dir.lengthSq() > 1e-6) {
+    dir.normalize();
+  } else {
+    dir.set(1, 0, -1).normalize();
+  }
+  return [pos, dir];
+}
+
+function findClosestProgress(route: ArcRoute, pos: THREE.Vector3): number {
+  const { pts, cumLen, totalLen } = route;
+  if (pts.length < 2 || totalLen < 1e-4) return 0;
+  let bestDistSq = Infinity;
+  let bestArc = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const ab = b.clone().sub(a);
+    const lenSq = ab.lengthSq();
+    const u = lenSq > 1e-6 ? Math.max(0, Math.min(1, pos.clone().sub(a).dot(ab) / lenSq)) : 0;
+    const proj = a.clone().addScaledVector(ab, u);
+    const dSq = pos.distanceToSquared(proj);
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestArc = cumLen[i] + (cumLen[i + 1] - cumLen[i]) * u;
+    }
+  }
+  return Math.max(0, Math.min(0.96, bestArc / totalLen));
+}
+
 export function Scene3D({
   mode,
   zones,
@@ -53,26 +121,47 @@ export function Scene3D({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const zonesRef = useRef(zones);
+  zonesRef.current = zones;
 
   const [webglError, setWebglError] = useState('');
   const [camMode, setCamMode] = useState<CameraMode>('orbit');
+  const [tourPlaying, setTourPlaying] = useState(false);
   const [wireframe, setWireframe] = useState(false);
   const [dynamicObstacle, setDynamicObstacle] = useState(false);
   const [trainingActive, setTrainingActive] = useState(true);
+  const [flightCompleted, setFlightCompleted] = useState(false);
+  const [flightPct, setFlightPct] = useState(0);
   const [missionTarget, setMissionTarget] = useState<'SPORTS' | 'HOSTELS' | 'TOWERS'>('HOSTELS');
   const [activeStopIdx, setActiveStopIdx] = useState(0);
   const [selectedBuildingId, setSelectedBuildingId] = useState<string>('ADMIN_PG');
-  const [orbitResetTick, setOrbitResetTick] = useState(0);
 
   // 3D Video Recording state
   const [recording, setRecording] = useState(false);
   const [recordedUrl, setRecordedUrl] = useState<string>('');
   const [recordSeconds, setRecordSeconds] = useState(0);
 
+  // Primitive zone fingerprint prevents 1s store tick reference churn from resetting the 3D scene
+  const zoneKey = zones
+    .map((z) => `${z.id}:${z.active ? 1 : 0}:${z.revision}:${z.rect.join(',')}`)
+    .join('|');
+
   const training = useMemo(
-    () => trainDroneAvoidance3D(zones, dynamicObstacle, missionTarget),
-    [zones, dynamicObstacle, missionTarget]
+    () => trainDroneAvoidance3D(zonesRef.current, dynamicObstacle, missionTarget),
+    [zoneKey, dynamicObstacle, missionTarget]
   );
+
+  // Persistent imperative scene handles so route/obstacle/camera changes never tear down WebGL
+  const routeGroupRef = useRef<THREE.Group | null>(null);
+  const corridorLinesRef = useRef<Record<PathId, THREE.Line> | null>(null);
+  const routeArcRef = useRef<ArcRoute>(buildArcRoute(training.waypoints));
+  const trainProgressRef = useRef(0);
+  const flightDoneRef = useRef(false);
+  const lastReportedPctRef = useRef(0);
+  const resetViewFnRef = useRef<(() => void) | null>(null);
+  const prevTargetRef = useRef(missionTarget);
+  const prevObstacleRef = useRef(dynamicObstacle);
+  const activeDronePosRef = useRef<THREE.Vector3 | null>(null);
 
   const liveRef = useRef({
     drones,
@@ -84,8 +173,10 @@ export function Scene3D({
     wireframe,
     training,
     trainingActive,
+    flightCompleted,
     dynamicObstacle,
     activeStopIdx,
+    activePath,
   });
   liveRef.current = {
     drones,
@@ -97,8 +188,10 @@ export function Scene3D({
     wireframe,
     training,
     trainingActive,
+    flightCompleted,
     dynamicObstacle,
     activeStopIdx,
+    activePath,
   };
 
   useEffect(() => {
@@ -107,14 +200,20 @@ export function Scene3D({
     };
   }, [recordedUrl]);
 
-  // Auto-advance camera tour stops every 4.5s when Auto-Tour is enabled
+  // Step once through BITM structures when Auto-Tour is playing, then hold steady (no infinite loop)
   useEffect(() => {
-    if (camMode !== 'auto-tour') return;
+    if (camMode !== 'auto-tour' || !tourPlaying) return;
     const id = setInterval(() => {
-      setActiveStopIdx((i) => (i + 1) % CAMERA_TOUR_STOPS.length);
-    }, 4500);
+      setActiveStopIdx((i) => {
+        if (i + 1 >= CAMERA_TOUR_STOPS.length) {
+          setTourPlaying(false);
+          return i;
+        }
+        return i + 1;
+      });
+    }, 3500);
     return () => clearInterval(id);
-  }, [camMode]);
+  }, [camMode, tourPlaying]);
 
   useEffect(() => {
     if (!recording) return;
@@ -409,42 +508,65 @@ export function Scene3D({
       zoneMeshes[z.id] = vol;
     });
 
-    // Schematic flight corridors A/B/C
+    // Schematic flight corridors A/B/C (updated in-place without rebuilding WebGL)
     const pathColors: Record<PathId, string> = { A: '#0284c7', B: '#059669', C: '#6366f1' };
+    const corridorLines = {} as Record<PathId, THREE.Line>;
     (['A', 'B', 'C'] as PathId[]).forEach((pid) => {
       const pts = PATHS[pid].map(([px, py]) => {
         const [wx, wz] = gridToWorld(px, py);
         return new THREE.Vector3(wx, 7.2, wz);
       });
+      const initPath = liveRef.current.activePath;
       const line = new THREE.Line(
         new THREE.BufferGeometry().setFromPoints(pts),
         new THREE.LineBasicMaterial({
           color: pathColors[pid],
           transparent: true,
-          opacity: !activePath || activePath === pid ? 0.5 : 0.18,
+          opacity: !initPath || initPath === pid ? 0.5 : 0.18,
         })
       );
       scene.add(line);
+      corridorLines[pid] = line;
     });
+    corridorLinesRef.current = corridorLines;
 
-    // Trained 3D A* Obstacle-Free Trajectory Line + Baseline Line
-    const trainedPts = training.waypoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
-    const trainedLine = new THREE.Line(
-      new THREE.BufferGeometry().setFromPoints(trainedPts),
-      new THREE.LineBasicMaterial({ color: '#10b981', linewidth: 2 })
-    );
-    scene.add(trainedLine);
+    // Container group for trained 3D A* trajectory (swapped in-place when route updates)
+    const routeGroup = new THREE.Group();
+    scene.add(routeGroup);
+    routeGroupRef.current = routeGroup;
 
-    training.waypoints.forEach((wp) => {
-      const marker = new THREE.Mesh(
-        new THREE.SphereGeometry(0.32, 10, 10),
-        new THREE.MeshBasicMaterial({ color: '#10b981' })
+    const rebuildRouteGroup = (wps: [number, number, number][]) => {
+      while (routeGroup.children.length > 0) {
+        const child = routeGroup.children.pop()!;
+        const mesh = child as THREE.Mesh;
+        if (mesh.geometry) mesh.geometry.dispose();
+        const mat = mesh.material;
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+        else if (mat) mat.dispose();
+      }
+      if (wps.length < 2) return;
+      const trainedPts = wps.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+      const trainedLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints(trainedPts),
+        new THREE.LineBasicMaterial({ color: '#10b981' })
       );
-      marker.position.set(wp[0], wp[1], wp[2]);
-      scene.add(marker);
-    });
+      routeGroup.add(trainedLine);
+      wps.forEach((wp, idx) => {
+        const isEndpoint = idx === 0 || idx === wps.length - 1;
+        const marker = new THREE.Mesh(
+          new THREE.SphereGeometry(isEndpoint ? 0.48 : 0.28, 12, 12),
+          new THREE.MeshBasicMaterial({
+            color: idx === 0 ? '#0284c7' : '#10b981',
+          })
+        );
+        marker.position.set(wp[0], wp[1], wp[2]);
+        routeGroup.add(marker);
+      });
+    };
+    rebuildRouteGroup(liveRef.current.training.waypoints);
+    routeArcRef.current = buildArcRoute(liveRef.current.training.waypoints);
 
-    // Drone mesh group (primary trained drone + fleet drones)
+    // Drone mesh factory (airframe yaws smoothly toward heading; only small rotors spin)
     const droneGroups: Record<string, THREE.Group> = {};
     const makeDrone = (colorHex: string) => {
       const grp = new THREE.Group();
@@ -460,34 +582,97 @@ export function Scene3D({
       const arm2 = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.14), armMat);
       arm2.rotation.y = -Math.PI / 4;
       grp.add(arm1, arm2);
+      const rotors: THREE.Mesh[] = [];
+      const rotorMat = new THREE.MeshBasicMaterial({
+        color: '#0f172a',
+        transparent: true,
+        opacity: 0.5,
+      });
+      const rOff = 0.92;
+      [
+        [rOff, rOff],
+        [-rOff, rOff],
+        [rOff, -rOff],
+        [-rOff, -rOff],
+      ].forEach(([rx, rz]) => {
+        const rotor = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.03, 0.1), rotorMat);
+        rotor.position.set(rx, 0.1, rz);
+        grp.add(rotor);
+        rotors.push(rotor);
+      });
       const beacon = new THREE.Mesh(
         new THREE.SphereGeometry(0.24, 10, 10),
         new THREE.MeshBasicMaterial({ color: '#38bdf8' })
       );
       beacon.position.y = 0.35;
       grp.add(beacon);
+      grp.userData.rotors = rotors;
       return grp;
     };
 
-    drones.forEach((dr) => {
+    const ensureDroneGroup = (id: string, idx: number) => {
+      if (droneGroups[id]) return droneGroups[id];
       const g = makeDrone('#0284c7');
-      g.position.set(-20, 6.0, 20);
+      const [startPos] = sampleArcRoute(routeArcRef.current, trainProgressRef.current);
+      if (id === liveRef.current.selectedDroneId) {
+        g.position.copy(startPos);
+      } else {
+        g.position.set(-22 + idx * 3.5, 4.5, 22);
+      }
       scene.add(g);
-      droneGroups[dr.id] = g;
-    });
+      droneGroups[id] = g;
+      return g;
+    };
+    liveRef.current.drones.forEach((dr, idx) => ensureDroneGroup(dr.id, idx));
 
-    // Pointer orbit + wheel zoom
+    // Pointer orbit + wheel zoom (initialized directly at rest angle so camera never drifts or loops)
+    const defaultLookAt = new THREE.Vector3(0, 2.5, 0);
     let theta = 0.78;
     let phi = 0.92;
     let radius = 58;
+    const sphericalOffset = (th: number, ph: number, r: number, target: THREE.Vector3) =>
+      new THREE.Vector3(
+        target.x + r * Math.sin(ph) * Math.cos(th),
+        target.y + r * Math.cos(ph),
+        target.z + r * Math.sin(ph) * Math.sin(th)
+      );
+    const smoothLookAt = defaultLookAt.clone();
+    const smoothCamPos = sphericalOffset(theta, phi, radius, smoothLookAt);
+    const smoothHeading = new THREE.Vector3(1, 0, -1).normalize();
+    camera.position.copy(smoothCamPos);
+    camera.lookAt(smoothLookAt);
+
     let dragging = false;
     let lastX = 0;
     let lastY = 0;
+
+    resetViewFnRef.current = () => {
+      theta = 0.78;
+      phi = 0.92;
+      radius = 58;
+      smoothLookAt.copy(defaultLookAt);
+      smoothCamPos.copy(sphericalOffset(theta, phi, radius, smoothLookAt));
+      setTourPlaying(false);
+      setCamMode('orbit');
+    };
 
     const onDown = (e: PointerEvent) => {
       dragging = true;
       lastX = e.clientX;
       lastY = e.clientY;
+      // Seamless handoff to stable user Orbit if dragging during Auto-Tour or FPV
+      if (liveRef.current.camMode !== 'orbit') {
+        const rel = smoothCamPos.clone().sub(defaultLookAt);
+        const r = Math.max(18, Math.min(95, rel.length()));
+        if (r > 0.1) {
+          radius = r;
+          phi = Math.max(0.24, Math.min(1.42, Math.acos(Math.max(-1, Math.min(1, rel.y / r)))));
+          theta = Math.atan2(rel.z, rel.x);
+        }
+        smoothLookAt.copy(defaultLookAt);
+        setTourPlaying(false);
+        setCamMode('orbit');
+      }
     };
     const onMove = (e: PointerEvent) => {
       if (!dragging) return;
@@ -521,35 +706,15 @@ export function Scene3D({
     window.addEventListener('resize', onResize);
 
     let rafId = 0;
-    let trainProgress = 0;
-    const smoothCamPos = new THREE.Vector3(-28, 22, 34);
-    const smoothLookAt = new THREE.Vector3(0, 3, 0);
-
-    const sampleTrainedPath = (tNorm: number): [THREE.Vector3, THREE.Vector3] => {
-      const wps = liveRef.current.training.waypoints;
-      if (wps.length < 2) {
-        return [new THREE.Vector3(-20, 6, 20), new THREE.Vector3(0, 6, 0)];
-      }
-      const segs = wps.length - 1;
-      const pingPong = tNorm <= 0.5 ? tNorm * 2 : (1 - tNorm) * 2;
-      const scaled = pingPong * segs;
-      const idx = Math.min(segs - 1, Math.floor(scaled));
-      const localT = scaled - idx;
-      const a = wps[idx];
-      const b = wps[idx + 1];
-      const posVec = new THREE.Vector3(
-        a[0] + (b[0] - a[0]) * localT,
-        a[1] + (b[1] - a[1]) * localT,
-        a[2] + (b[2] - a[2]) * localT
-      );
-      const nextVec = new THREE.Vector3(b[0], b[1], b[2]);
-      return [posVec, nextVec];
-    };
+    let prevNow = performance.now();
 
     const animate = () => {
       rafId = requestAnimationFrame(animate);
-      const live = liveRef.current;
+      const nowMs = performance.now();
+      const dt = Math.min(0.25, Math.max(0.001, (nowMs - prevNow) / 1000));
+      prevNow = nowMs;
 
+      const live = liveRef.current;
       craneGroup.visible = live.dynamicObstacle;
       live.zones.forEach((z) => {
         if (zoneMeshes[z.id]) zoneMeshes[z.id].visible = z.active;
@@ -558,29 +723,69 @@ export function Scene3D({
         m.wireframe = live.wireframe && mode === 'reconstruction';
       });
 
-      if (live.trainingActive) {
-        trainProgress = (trainProgress + 0.0022) % 1;
+      const routeArc = routeArcRef.current;
+      if (live.trainingActive && !flightDoneRef.current) {
+        const cruiseUnitsPerSec = 10.5;
+        const step = (cruiseUnitsPerSec * dt) / Math.max(1, routeArc.totalLen);
+        const nextProgress = Math.min(1, trainProgressRef.current + step);
+        trainProgressRef.current = nextProgress;
+
+        const pct = Math.round(nextProgress * 100);
+        if (nextProgress >= 1) {
+          flightDoneRef.current = true;
+          lastReportedPctRef.current = 100;
+          setFlightPct(100);
+          setFlightCompleted(true);
+          setTrainingActive(false);
+        } else if (Math.abs(pct - lastReportedPctRef.current) >= 2) {
+          lastReportedPctRef.current = pct;
+          setFlightPct(pct);
+        }
       }
 
-      const [trainedPos, trainedLook] = sampleTrainedPath(trainProgress);
+      const [trainedPos, trainedDir] = sampleArcRoute(routeArc, trainProgressRef.current);
+      smoothHeading.lerp(trainedDir, Math.min(1, dt * 8)).normalize();
 
       live.drones.forEach((dr, idx) => {
-        const grp = droneGroups[dr.id];
-        if (!grp) return;
+        const grp = ensureDroneGroup(dr.id, idx);
         const tp = live.tele[dr.id];
         const st = live.healthOf(dr.id);
+        const useMobileLive = Boolean(tp && st === 'ONLINE' && tp.source === 'MOBILE_GPS');
+        const useSimTelemetry = Boolean(
+          tp && st === 'ONLINE' && dr.id !== live.selectedDroneId
+        );
 
-        if (tp && st === 'ONLINE') {
+        let isFlying = false;
+        if (useMobileLive || useSimTelemetry) {
           const [wx, wz] = gridToWorld(tp.last[0], tp.last[1]);
           const wy = tp.altitudeM ? Math.max(3.5, tp.altitudeM / 12) : 6.0;
           grp.position.lerp(new THREE.Vector3(wx, wy, wz), 0.14);
-        } else if (dr.id === live.selectedDroneId && live.trainingActive) {
-          grp.position.lerp(trainedPos, 0.2);
+          isFlying = true;
+        } else if (dr.id === live.selectedDroneId) {
+          const hoverOffset = flightDoneRef.current ? Math.sin(nowMs * 0.003) * 0.08 : 0;
+          const targetVec = trainedPos.clone();
+          targetVec.y += hoverOffset;
+          grp.position.lerp(targetVec, Math.min(1, dt * 12));
+          activeDronePosRef.current = grp.position.clone();
+          // Face cleanly along flight tangent instead of spinning chassis in circles
+          const targetYaw = Math.atan2(smoothHeading.x, smoothHeading.z);
+          let diff = targetYaw - grp.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          grp.rotation.y += diff * Math.min(1, dt * 8);
+          isFlying = live.trainingActive || flightDoneRef.current;
         } else if (tp) {
           const [wx, wz] = gridToWorld(tp.last[0], tp.last[1]);
           grp.position.lerp(new THREE.Vector3(wx, 5.5, wz), 0.1);
         } else {
           grp.position.set(-22 + idx * 3.5, 4.5, 22);
+        }
+
+        const rotors = (grp.userData.rotors as THREE.Mesh[] | undefined) ?? [];
+        if (isFlying) {
+          rotors.forEach((r, rIdx) => {
+            r.rotation.y += (rIdx % 2 === 0 ? 1 : -1) * dt * 26;
+          });
         }
 
         const bodyMesh = grp.children[0] as THREE.Mesh;
@@ -594,33 +799,30 @@ export function Scene3D({
                 ? '#0284c7'
                 : '#38bdf8'
         );
-        grp.rotation.y += 0.03;
       });
 
-      // Camera Mode Controller (Orbit vs Auto-Tour across BITM buildings vs Drone FPV)
+      // Camera Mode Controller (Stable Orbit / Single-Pass Auto-Tour / Smoothed Drone FPV)
       const activeGroup = droneGroups[live.selectedDroneId];
       if (live.camMode === 'auto-tour') {
         const stop = CAMERA_TOUR_STOPS[live.activeStopIdx % CAMERA_TOUR_STOPS.length];
-        smoothCamPos.lerp(new THREE.Vector3(...stop.camPos), 0.04);
-        smoothLookAt.lerp(new THREE.Vector3(...stop.lookAt), 0.05);
+        smoothCamPos.lerp(new THREE.Vector3(...stop.camPos), Math.min(1, dt * 3.5));
+        smoothLookAt.lerp(new THREE.Vector3(...stop.lookAt), Math.min(1, dt * 4.2));
         camera.position.copy(smoothCamPos);
         camera.lookAt(smoothLookAt);
       } else if (live.camMode === 'drone-fpv' && activeGroup) {
-        const dir = trainedLook.clone().sub(activeGroup.position).normalize();
-        const behind = dir.lengthSq() > 0.01 ? dir.multiplyScalar(-7.5) : new THREE.Vector3(-6, 0, 5);
-        const desiredCam = activeGroup.position.clone().add(behind).add(new THREE.Vector3(0, 3.8, 0));
-        smoothCamPos.lerp(desiredCam, 0.1);
-        smoothLookAt.lerp(activeGroup.position, 0.14);
+        const desiredCam = activeGroup.position
+          .clone()
+          .addScaledVector(smoothHeading, -8.0)
+          .add(new THREE.Vector3(0, 3.8, 0));
+        const desiredLook = activeGroup.position.clone().addScaledVector(smoothHeading, 4.5);
+        smoothCamPos.lerp(desiredCam, Math.min(1, dt * 6));
+        smoothLookAt.lerp(desiredLook, Math.min(1, dt * 7));
         camera.position.copy(smoothCamPos);
         camera.lookAt(smoothLookAt);
       } else {
-        smoothLookAt.lerp(new THREE.Vector3(0, 2.5, 0), 0.1);
-        const orbitTarget = new THREE.Vector3(
-          smoothLookAt.x + radius * Math.sin(phi) * Math.cos(theta),
-          smoothLookAt.y + radius * Math.cos(phi),
-          smoothLookAt.z + radius * Math.sin(phi) * Math.sin(theta)
-        );
-        smoothCamPos.lerp(orbitTarget, 0.18);
+        smoothLookAt.lerp(defaultLookAt, Math.min(1, dt * 8));
+        const orbitTarget = sphericalOffset(theta, phi, radius, smoothLookAt);
+        smoothCamPos.lerp(orbitTarget, Math.min(1, dt * 12));
         camera.position.copy(smoothCamPos);
         camera.lookAt(smoothLookAt);
       }
@@ -632,6 +834,9 @@ export function Scene3D({
 
     return () => {
       cancelAnimationFrame(rafId);
+      resetViewFnRef.current = null;
+      routeGroupRef.current = null;
+      corridorLinesRef.current = null;
       window.removeEventListener('resize', onResize);
       dom.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
@@ -647,7 +852,96 @@ export function Scene3D({
       });
       renderer.dispose();
     };
-  }, [mode, activePath, orbitResetTick, training]);
+  }, [mode]);
+
+  // Update trained 3D A* path visuals in-place without rebuilding WebGL or moving camera
+  useEffect(() => {
+    const newArc = buildArcRoute(training.waypoints);
+    routeArcRef.current = newArc;
+
+    const targetChanged = prevTargetRef.current !== missionTarget;
+    const obstacleChanged = prevObstacleRef.current !== dynamicObstacle;
+    prevTargetRef.current = missionTarget;
+    prevObstacleRef.current = dynamicObstacle;
+
+    if (targetChanged) {
+      trainProgressRef.current = 0;
+      flightDoneRef.current = false;
+      lastReportedPctRef.current = 0;
+      setFlightPct(0);
+      setFlightCompleted(false);
+      setTrainingActive(true);
+    } else if (obstacleChanged) {
+      if (flightDoneRef.current || trainProgressRef.current >= 0.98) {
+        trainProgressRef.current = 0;
+        flightDoneRef.current = false;
+        lastReportedPctRef.current = 0;
+        setFlightPct(0);
+        setFlightCompleted(false);
+        setTrainingActive(true);
+      } else if (activeDronePosRef.current) {
+        trainProgressRef.current = findClosestProgress(newArc, activeDronePosRef.current);
+      }
+    }
+
+    const routeGroup = routeGroupRef.current;
+    if (!routeGroup) return;
+    while (routeGroup.children.length > 0) {
+      const child = routeGroup.children.pop()!;
+      const mesh = child as THREE.Mesh;
+      if (mesh.geometry) mesh.geometry.dispose();
+      const mat = mesh.material;
+      if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
+      else if (mat) mat.dispose();
+    }
+    if (training.waypoints.length >= 2) {
+      const trainedPts = training.waypoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+      routeGroup.add(
+        new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(trainedPts),
+          new THREE.LineBasicMaterial({ color: '#10b981' })
+        )
+      );
+      training.waypoints.forEach((wp, idx) => {
+        const isEndpoint = idx === 0 || idx === training.waypoints.length - 1;
+        const marker = new THREE.Mesh(
+          new THREE.SphereGeometry(isEndpoint ? 0.48 : 0.28, 12, 12),
+          new THREE.MeshBasicMaterial({
+            color: idx === 0 ? '#0284c7' : '#10b981',
+          })
+        );
+        marker.position.set(wp[0], wp[1], wp[2]);
+        routeGroup.add(marker);
+      });
+    }
+  }, [training, missionTarget, dynamicObstacle]);
+
+  // Update schematic corridor opacities in-place
+  useEffect(() => {
+    const lines = corridorLinesRef.current;
+    if (!lines) return;
+    (['A', 'B', 'C'] as PathId[]).forEach((pid) => {
+      const mat = lines[pid]?.material as THREE.LineBasicMaterial | undefined;
+      if (mat) {
+        mat.opacity = !activePath || activePath === pid ? 0.5 : 0.18;
+      }
+    });
+  }, [activePath]);
+
+  const handleToggleFlight = () => {
+    if (trainingActive) {
+      setTrainingActive(false);
+      return;
+    }
+    if (flightCompleted || flightDoneRef.current || trainProgressRef.current >= 0.99) {
+      trainProgressRef.current = 0;
+      flightDoneRef.current = false;
+      lastReportedPctRef.current = 0;
+      setFlightPct(0);
+      setFlightCompleted(false);
+    }
+    setTrainingActive(true);
+  };
 
   const startRecording = () => {
     const canvas = canvasRef.current;
@@ -714,7 +1008,10 @@ export function Scene3D({
           <Btn
             compact
             variant={camMode === 'orbit' ? 'primary' : 'outline'}
-            onClick={() => setCamMode('orbit')}
+            onClick={() => {
+              setTourPlaying(false);
+              setCamMode('orbit');
+            }}
           >
             <RotateCcw className="h-3.5 w-3.5" />
             Orbit
@@ -722,7 +1019,11 @@ export function Scene3D({
           <Btn
             compact
             variant={camMode === 'auto-tour' ? 'secondary' : 'outline'}
-            onClick={() => setCamMode('auto-tour')}
+            onClick={() => {
+              setActiveStopIdx(0);
+              setTourPlaying(true);
+              setCamMode('auto-tour');
+            }}
           >
             <Camera className="h-3.5 w-3.5" />
             Auto-Camera Tour
@@ -730,7 +1031,10 @@ export function Scene3D({
           <Btn
             compact
             variant={camMode === 'drone-fpv' ? 'secondary' : 'outline'}
-            onClick={() => setCamMode('drone-fpv')}
+            onClick={() => {
+              setTourPlaying(false);
+              setCamMode('drone-fpv');
+            }}
           >
             <LocateFixed className="h-3.5 w-3.5" />
             Drone FPV
@@ -788,10 +1092,14 @@ export function Scene3D({
             <Btn
               compact
               variant={trainingActive ? 'secondary' : 'outline'}
-              onClick={() => setTrainingActive((v) => !v)}
+              onClick={handleToggleFlight}
             >
               <Play className="h-3.5 w-3.5" />
-              {trainingActive ? 'Pause Trained Flight' : 'Run Trained Flight'}
+              {trainingActive
+                ? 'Pause Trained Flight'
+                : flightCompleted
+                  ? 'Replay Complete Path'
+                  : 'Run Trained Flight'}
             </Btn>
             <Btn
               compact
@@ -825,7 +1133,7 @@ export function Scene3D({
                 Stop Recording
               </Btn>
             )}
-            <Btn compact variant="outline" onClick={() => setOrbitResetTick((n) => n + 1)}>
+            <Btn compact variant="outline" onClick={() => resetViewFnRef.current?.()}>
               Reset View
             </Btn>
           </div>
@@ -858,8 +1166,11 @@ export function Scene3D({
         </div>
         <p className="mt-2 flex items-center gap-1.5 text-[11px] text-slate-600">
           <Sparkles className="h-3.5 w-3.5 text-sky-600 shrink-0" />
-          {training.reason} · Path length: {training.pathLengthM}m · Episode 5 reward:{' '}
-          {training.episodes[4]?.reward}/100 (0 collisions)
+          {training.reason} · Path length: {training.pathLengthM}m · Progress:{' '}
+          <b className="font-mono-data text-slate-800">
+            {flightCompleted ? `100% (Arrived at ${missionTarget})` : `${flightPct}%`}
+          </b>{' '}
+          · Episode 5 reward: {training.episodes[4]?.reward}/100 (0 collisions)
         </p>
       </div>
 
@@ -910,6 +1221,7 @@ export function Scene3D({
               onClick={() => {
                 setSelectedBuildingId(st.buildingId);
                 setActiveStopIdx(idx);
+                setTourPlaying(false);
                 setCamMode('auto-tour');
               }}
               className={`shrink-0 overflow-hidden rounded-xl border text-left transition ${
